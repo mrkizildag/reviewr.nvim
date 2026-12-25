@@ -50,10 +50,10 @@ means the pair has no diff; say so rather than retrying.
 
 Run Neovim in the repository's directory, so the plugin finds the repo.
 
-In Rex (`REX_SESSION` is set), split to the right of your own terminal:
+In Rex (`REX_BLOCK` is set), split to the right of your own terminal:
 
 ```sh
-rex split -s "$REX_SESSION" -b "$REX_BLOCK" --split=right --ratio 60 -c "$repo" -- \
+rex split -s "$REX_BLOCK" -b "$REX_BLOCK" --split=right --ratio 60 -c "$repo" -- \
   nvim -c 'ReviewrOpen main feature'
 ```
 
@@ -65,14 +65,14 @@ agent's terminal, cmd+r pairs the review with that agent (block label
 `review:<agent block>`, `vim.g.reviewr_agent` inside Neovim): `s` sends to it
 and the turn view follows only its turns. Unpaired reviews are labelled
 `review`. Before opening one, look for a `review` block of
-the same repository in `rex api call session.list_blocks '{"session_id": "'"$REX_SESSION"'"}'`:
+the same repository in `rex block ls -s "$REX_BLOCK" --json`:
 if it is detached, show it with `session.move_block` beside your terminal
 rather than opening a second review.
 
 In tmux: `tmux split-window -h -c "$repo" "nvim -c 'ReviewrOpen main feature'"`.
 Elsewhere, give the user the command to run.
 
-Check that it opened: capture the pane (`rex capture -s "$REX_SESSION" -b "$block" --trim`)
+Check that it opened: capture the pane (`rex capture -s "$REX_BLOCK" -b "$block" --trim`)
 and look for `changed files (N)`.
 
 ## Drive a review that is already open
@@ -82,9 +82,9 @@ shows `nvim` in the foreground) and type an Ex command into it; the open review
 tab switches in place and keeps its comments:
 
 ```sh
-rex send-key -s "$REX_SESSION" -b "$block" escape
-rex send -s "$REX_SESSION" -b "$block" ':ReviewrOpen main other-branch'
-rex send-key -s "$REX_SESSION" -b "$block" enter
+rex send-key -s "$REX_BLOCK" -b "$block" escape
+rex send -s "$REX_BLOCK" -b "$block" ':ReviewrOpen main other-branch'
+rex send-key -s "$REX_BLOCK" -b "$block" enter
 ```
 
 Never close the review (`q`, `:q`, `:qa`, closing the pane): comments are kept
