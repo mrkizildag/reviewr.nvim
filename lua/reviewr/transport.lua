@@ -99,14 +99,14 @@ local function tmux_candidates(repo_root)
   return cands
 end
 
-local function rex_cand(t, repo_root)
+local function rex_cand(t, repo_root, own_session)
   local fg = t.foreground or {}
   local name
   for _, n in ipairs({ fg.argv0, fg.name, fg.invoked_path }) do
     if is_agent(basename(n)) then name = basename(n); break end
   end
   if not name or t.block_id == vim.env.REX_BLOCK then return nil end
-  local own = t.session_id == vim.env.REX_SESSION
+  local own = t.session_id == own_session
   local here = in_repo(fg.cwd, repo_root)
   local title = (t.title and t.title ~= "") and t.title or t.block_label or t.block_id
   return {
@@ -125,8 +125,13 @@ end
 -- other sessions that work in the repo.
 function M.rex_candidates(repo_root)
   local cands = {}
-  for _, t in ipairs(require("reviewr.rex").terminals()) do
-    local c = rex_cand(t, repo_root)
+  local terminals = require("reviewr.rex").terminals()
+  local own_session
+  for _, t in ipairs(terminals) do
+    if t.block_id == vim.env.REX_BLOCK then own_session = t.session_id end
+  end
+  for _, t in ipairs(terminals) do
+    local c = rex_cand(t, repo_root, own_session)
     if c and (c.own or c.here) then table.insert(cands, c) end
   end
   return cands

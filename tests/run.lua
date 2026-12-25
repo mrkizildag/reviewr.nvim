@@ -1,7 +1,7 @@
 -- Headless spec suite: nvim --headless -u NONE -l tests/run.lua
 local plugin = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.rtp:prepend(plugin)
-vim.env.REX_SESSION, vim.env.TMUX, vim.env.WEZTERM_PANE, vim.env.WEZTERM_UNIX_SOCKET = nil, nil, nil, nil
+vim.env.REX_BLOCK, vim.env.TMUX, vim.env.WEZTERM_PANE, vim.env.WEZTERM_UNIX_SOCKET = nil, nil, nil, nil
 
 local reviewr = require("reviewr").setup({ adapters = { "neovim-terminal", "filesystem-inbox" } })
 local ui = require("reviewr.ui")
@@ -225,6 +225,26 @@ test("Rex terminals are listed even when another session's blocks can't be", fun
   eq(vim.tbl_map(function(t) return t.block_id end, list), { "b:agent" })
 end)
 
+test("in Rex, agents in Neovim's own session are offered wherever they work", function()
+  local rex = require("reviewr.rex")
+  local terminals, executable = rex.terminals, vim.fn.executable
+  local function terminal(session, block, program)
+    return { session_id = session, block_id = block, foreground = { argv0 = program, cwd = "/elsewhere" } }
+  end
+  rex.terminals = function()
+    return { terminal("s:own", "b:agent", "claude"), terminal("s:own", "b:nvim", "nvim"),
+      terminal("s:other", "b:stranger", "claude") }
+  end
+  vim.fn.executable = function() return 1 end
+  local outside = rex.available()
+  vim.env.REX_BLOCK = "b:nvim"
+  local inside, cands = rex.available(), transport.rex_candidates(repo)
+  vim.env.REX_BLOCK = nil
+  rex.terminals, vim.fn.executable = terminals, executable
+  eq({ outside, inside }, { false, true })
+  eq(vim.tbl_map(function(c) return c.id end, cands), { "b:agent" })
+end)
+
 test("send skips a terminal that is not running an agent", function()
   vim.cmd("tabnew | terminal sleep 30")
   eq(#transport.detect(repo), 0)
@@ -344,9 +364,9 @@ end)
 test("copying in Rex also sends OSC 52, so a remote Neovim reaches the local clipboard", function()
   local sent
   package.loaded["vim.ui.clipboard.osc52"] = { copy = function() return function(lines) sent = lines end end }
-  vim.env.REX_SESSION = "session:test"
+  vim.env.REX_BLOCK = "block:test"
   require("reviewr.clipboard").copy("a\nb")
-  vim.env.REX_SESSION = nil
+  vim.env.REX_BLOCK = nil
   package.loaded["vim.ui.clipboard.osc52"] = nil
   eq(sent, { "a", "b" })
 end)
@@ -401,7 +421,7 @@ test("s sends straight to the paired agent; S and a gone agent fall back to choo
   rex.write = function(_, block) wrote = block; return true end
   rex.focus = function() return true end
   ui.pick = function(items, _, cb) picked = #items; cb(nil) end
-  vim.env.REX_SESSION = "session:t"
+  vim.env.REX_BLOCK = "block:nvim"
   vim.g.reviewr_agent = { session = "session:t", block = "block:A", name = "codex" }
   require("reviewr.config").merge({ adapters = { "rex", "filesystem-inbox" } })
   store.clear()
@@ -415,7 +435,7 @@ test("s sends straight to the paired agent; S and a gone agent fall back to choo
   local _, _, gone = reviewr.export("send")
   assert(gone and gone:find(".reviewr/inbox", 1, true), tostring(gone))
   rex.terminals, rex.write, rex.focus, ui.pick, rex.available = terminals, write, focus, select, available
-  vim.env.REX_SESSION = nil
+  vim.env.REX_BLOCK = nil
   require("reviewr.config").merge({ adapters = { "neovim-terminal", "filesystem-inbox" } })
   vim.g.reviewr_agent = nil
   store.clear()
@@ -875,7 +895,7 @@ test("a pasted review cannot end the bracketed paste early", function()
   end
   rex.write = function(_, _, d) data = d; return true end
   rex.focus = function() return true end
-  vim.env.REX_SESSION = "session:t"
+  vim.env.REX_BLOCK = "block:nvim"
   vim.g.reviewr_agent = { session = "session:t", block = "block:A", name = "codex" }
   require("reviewr.config").merge({ adapters = { "rex" } })
   store.clear()
@@ -885,7 +905,7 @@ test("a pasted review cannot end the bracketed paste early", function()
   eq(ends, 1)
   assert(vim.endswith(data, "\27[201~"), "the end marker closes the paste")
   rex.terminals, rex.write, rex.focus = terminals, rwrite, focus
-  vim.env.REX_SESSION, vim.g.reviewr_agent = nil, nil
+  vim.env.REX_BLOCK, vim.g.reviewr_agent = nil, nil
   require("reviewr.config").merge({ adapters = { "neovim-terminal", "filesystem-inbox" } })
   store.clear()
 end)
