@@ -13,7 +13,7 @@ nvim=(nvim --cmd 'lua vim.g.reviewr_standalone = true' -c "ReviewrThreads $threa
 # One session for every review: Rex keeps a session whose last tab closed.
 created=$("$rex" window new -s t3-reviews -c "$PWD" --json -- "${nvim[@]}" 2>/dev/null) ||
   created=$("$rex" new t3-reviews -c "$PWD" --json -- "${nvim[@]}")
-field() { printf '%s' "$1" | grep -o "\"$2\": *\"[^\"]*\"" | head -n 1 | cut -d'"' -f4; }
+field() { printf '%s' "$1" | grep -o "\"$2\": *\"[^\"]*\"" | head -n 1 | cut -d'"' -f4 || true; }
 # `window new` answers without the session's id, which session.select needs
 session=$(field "$("$rex" session inspect t3-reviews --json)" session_id)
 window=$(field "$created" window_id)

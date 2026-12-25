@@ -16,6 +16,8 @@ sqlite3 -readonly -separator $'\t' "$db" "select project_id, workspace_root,
     json_object('id', project_id, 'title', title, 'root', workspace_root)
   from projection_projects where deleted_at is null and archived_at is null" > "$out/projects" || exit 1
 
+[ -s "$out/projects" ] || exit 0
+
 one() {
   IFS=$'\t' read -r id root json <<< "$1"
   file=$(mktemp "$out/p.XXXXXX")

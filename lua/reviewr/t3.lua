@@ -47,13 +47,18 @@ function M.command(host, argv)
     table.concat(vim.tbl_map(quote, argv), " ") }
 end
 
--- cb(stdout, err): err is set when the command failed, stdout even then.
+-- cb(stdout, err, unsure): err is set when the command failed, stdout even
+-- then; unsure when it may have done its work all the same.
 function M.run(host, argv, stdin, cb)
   local ok, err = pcall(vim.system, M.command(host, argv), { stdin = stdin, text = true, timeout = 60000 }, function(res)
     vim.schedule(function()
       local why = res.code ~= 0 and vim.trim(res.stderr or "") or nil
-      if why == "" then why = "exited with " .. res.code end
-      cb(res.stdout or "", why)
+      local cut_off = res.code == 124 or res.signal ~= 0
+      if why == "" then why = cut_off and "no answer in time" or "exited with " .. res.code end
+      -- ssh exits 255 both when it never connected and when it lost the connection
+      local unreached = why and (why:find("connect to host", 1, true) or why:find("resolve hostname", 1, true)
+        or why:find("Permission denied", 1, true) or why:find("Host key verification", 1, true))
+      cb(res.stdout or "", why, cut_off or (host ~= "local" and res.code == 255 and not unreached))
     end)
   end)
   if not ok then cb("", tostring(err)) end
@@ -67,9 +72,10 @@ end
 local function t3_json(host, args, stdin, cb)
   local argv = { "bash", "-c", T3, "t3" }
   vim.list_extend(argv, args)
-  M.run(host, argv, stdin, function(out, err)
-    local data = not err and decode(out) or nil
-    cb(data, err or (not data and "t3 returned invalid JSON") or nil)
+  M.run(host, argv, stdin, function(out, err, unsure)
+    -- a login script may print something first
+    local data = not err and decode(out:match("{.*") or "") or nil
+    cb(data, err or (not data and "t3 returned invalid JSON") or nil, unsure or (not err and not data))
   end)
 end
 
@@ -100,7 +106,7 @@ function M.parse(out, host)
       table.insert(data.projects, { id = project.id, title = project.title, host = host, slugs = slugs })
       for _, t in ipairs(threads) do
         local thread = thread_of(t, host, project.title)
-        if #thread.prs > 0 and not t.parentThreadId then table.insert(data.threads, thread) end
+        if #thread.prs > 0 and t.relationshipToParent ~= "subagent" then table.insert(data.threads, thread) end
       end
     end
   end
@@ -127,17 +133,17 @@ function M.show(host, id, cb)
   end)
 end
 
--- cb(ok, err)
+-- cb(ok, err, unsure)
 function M.send(host, id, text, cb)
-  t3_json(host, { "thread", "send", id, "-", "--json" }, text, function(data, err) cb(data ~= nil, err) end)
+  t3_json(host, { "thread", "send", id, "-", "--json" }, text, function(data, err, unsure) cb(data ~= nil, err, unsure) end)
 end
 
--- Starts a thread in its own worktree: cb(thread_id, err)
+-- Starts a thread in its own worktree: cb(thread_id, err, unsure)
 function M.start(project, opts, text, cb)
   t3_json(project.host, { "thread", "start", project.id, "-", "--title", opts.title, "--worktree", opts.base, "--json" },
-    text, function(data, err)
+    text, function(data, err, unsure)
       local id = data and (data.threadId or (data.thread or {}).threadId)
-      cb(id, err or (not id and "t3 did not say which thread it started") or nil)
+      cb(id, err or (not id and "t3 did not say which thread it started") or nil, unsure or (data and not id))
     end)
 end
 

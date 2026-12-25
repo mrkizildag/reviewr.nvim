@@ -537,6 +537,10 @@ end
 --   keys              key -> { what it does, fn }: more keys for the list
 -- An item that is a table with a `heading` or `note` string (and an optional
 -- `hl`) is a static row: shown, never selected.
+-- The windows of the open pickers. Only the last holds the focus: two would take
+-- it from each other forever.
+local picker_wins = {}
+
 local function open_pick(all_items, opts, on_choice, release)
   opts = opts or {}
   local items = all_items
@@ -895,14 +899,18 @@ local function open_pick(all_items, opts, on_choice, release)
   local function finish(choice)
     if done then return end
     done = true
+    picker_wins = vim.tbl_filter(function(w) return w ~= win end, picker_wins)
     vim.api.nvim_del_augroup_by_id(group)
     if vim.fn.mode() == "i" then vim.cmd.stopinsert() end
     for _, w in pairs({ win = win, panel = panel_win, search = search_win, backdrop = backdrop }) do
       if vim.api.nvim_win_is_valid(w) then vim.api.nvim_win_close(w, true) end
     end
     release()
+    local below = picker_wins[#picker_wins]
+    if below and vim.api.nvim_win_is_valid(below) then vim.api.nvim_set_current_win(below) end
     on_choice(choice)
   end
+  table.insert(picker_wins, win)
   local function map(keys, fn)
     for _, key in ipairs(keys) do
       vim.keymap.set("n", key, fn, { buffer = buf, silent = true, nowait = true })
@@ -990,7 +998,7 @@ local function open_pick(all_items, opts, on_choice, release)
       if done then return end
       if not vim.api.nvim_win_is_valid(win) then return finish(nil) end
       local cur = vim.api.nvim_get_current_win()
-      if cur == win or cur == search_win then return end
+      if cur == win or cur == search_win or picker_wins[#picker_wins] ~= win then return end
       if vim.fn.mode() == "i" then vim.cmd.stopinsert() end
       vim.api.nvim_set_current_win(win)
     end)
@@ -1118,8 +1126,9 @@ function M.winbar()
   local right = M.hint(#require("reviewr.store").unsent()) .. " "
   local width = vim.api.nvim_win_get_width(vim.g.statusline_winid or 0)
   local gap = width - vim.fn.strwidth(left) - vim.fn.strwidth(right)
-  if gap < 2 then return left end
-  return left .. string.rep(" ", gap) .. right
+  local bar = gap < 2 and left or left .. string.rep(" ", gap) .. right
+  -- titles come from outside, and the winbar evaluates %{…}
+  return (bar:gsub("%%", "%%%%"))
 end
 
 return M

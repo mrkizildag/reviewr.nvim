@@ -1046,19 +1046,17 @@ local function message(comments, pr)
   return table.concat(lines, "\n")
 end
 
--- Sends the comments made on the open pull request, those not sent yet, to its
--- T3 thread. T3 runs what it gets, so nothing goes twice or to another PR's thread.
+-- Sends the comments made on the open pull request, those T3 doesn't have yet, to
+-- its thread. `to_t3` is the body T3 got; `sent` also covers a copy or an agent. T3 runs what it gets, so nothing goes twice or to another PR's thread.
 local function export_to_thread(target, comments, finish)
-  local mine = vim.tbl_filter(function(c) return c.pr == reviewed_pr.url and not c.sent end, comments)
+  local mine = vim.tbl_filter(function(c) return c.pr == reviewed_pr.url and c.to_t3 ~= c.body end, comments)
   if #mine == 0 then return finish(false, "no new comments on this pull request") end
   local bodies = vim.tbl_map(function(c) return c.body end, mine)
-  local text = message(mine, reviewed_pr)
-  if target.new then
-    text = text .. "\nCheck the branch out first: gh pr checkout " .. reviewed_pr.number
-  end
-  require("reviewr.threads").send(target, reviewed_pr, text, function(label)
+  local text, checkout = message(mine, reviewed_pr), "gh pr checkout " .. reviewed_pr.number
+  local function build(new) return text .. (new and "\nCheck the branch out first: " .. checkout or "") end
+  require("reviewr.threads").send(target, reviewed_pr, build, function(label)
     -- one edited while the message was on its way still has to go out
-    for i, c in ipairs(mine) do c.sent = c.body == bodies[i] end
+    for i, c in ipairs(mine) do c.to_t3, c.sent = bodies[i], c.body == bodies[i] end
     events.emit("Exported", { target = "t3", label = label, count = #mine })
     finish(true, #mine, label)
   end)

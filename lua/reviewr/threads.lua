@@ -4,6 +4,13 @@ local t3 = require("reviewr.t3")
 
 local M = {}
 
+-- T3's states of a thread nothing runs in; it has others while one does.
+local AT_REST = { idle = true, completed = true, interrupted = true, failed = true, cancelled = true, rolled_back = true }
+
+-- The open message box, or the one whose message is on its way. A second
+-- would send the same comments again.
+local current_box
+
 local function first_line(text) return vim.split(tostring(text), "\n")[1] end
 
 local function url_set(prs)
@@ -55,7 +62,7 @@ local function thread_row(thread)
   local ui = require("reviewr.ui")
   local open = #open_ones(thread.prs)
   local state = thread.waiting and { "asks you something", "ReviewrPending" }
-    or thread.status == "running" and { "working", "ReviewrPending" } or nil
+    or not AT_REST[thread.status] and { "working", "ReviewrPending" } or nil
   local count = open > 0 and (open .. " open") or (#thread.prs .. " merged or closed")
   local second = { { "  " }, { t3.host_label(thread.host), "ReviewrNumber" },
     { " · " .. (thread.project or "?") .. " · " .. count, "ReviewrDim" } }
@@ -68,10 +75,15 @@ end
 -- The rows of the list: threads with open pull requests (any, with `all`),
 -- latest first, then `prs` no thread has.
 function M.rows(by_host, prs, all)
-  local threads, linked, rows = {}, {}, {}
+  local threads, linked, open, rows = {}, {}, {}, {}
+  for _, pr in ipairs(prs) do open[pr.url:lower()] = true end
   for _, data in pairs(by_host) do
     for _, thread in ipairs(data.threads) do
-      for _, pr in ipairs(thread.prs) do linked[pr.url:lower()] = true end
+      for _, pr in ipairs(thread.prs) do
+        linked[pr.url:lower()] = true
+        -- T3 can miss that a pull request was reopened
+        if pr.state == "closed" and open[pr.url:lower()] then pr.state = "open" end
+      end
       if all or #open_ones(thread.prs) > 0 then table.insert(threads, thread) end
     end
   end
@@ -108,6 +120,9 @@ function M.pick()
   local by_host, prs, all, errors = {}, cache.read(cache.list_path(nil)) or {}, false, {}
   for _, host in ipairs(hosts) do by_host[host] = cache.read(cache.threads_path(host)) end
   local pending = #hosts + 1
+  -- what is known of each machine, for a pull request that seems to have no thread
+  local known = { by_host = by_host, loading = {}, failed = {} }
+  for _, host in ipairs(hosts) do known.loading[host] = true end
   local handle
 
   local function items()
@@ -142,18 +157,17 @@ function M.pick()
     if not item then return end
     if item.prs then return M.pick_pr(item, all) end
     review({ slug = item.repository.nameWithOwner, number = item.number },
-      { new = true, by_host = by_host, urls = url_set({ item }) })
+      { new = true, known = known, urls = url_set({ item }) })
   end)
   handle.set_status("refreshing…")
 
   for _, host in ipairs(hosts) do
     t3.list(host, function(data, err)
       pending = pending - 1
-      if data then
-        by_host[host] = data
-        -- half a list must not replace a whole one on disk
-        if not err then cache.write(cache.threads_path(host), data) end
-      end
+      known.loading[host], known.failed[host] = nil, err and true or nil
+      -- half a list must not replace a whole one
+      if data and (not err or not by_host[host]) then by_host[host] = data end
+      if data and not err then cache.write(cache.threads_path(host), data) end
       if err then table.insert(errors, t3.host_label(host) .. ": " .. first_line(err)) end
       show()
     end)
@@ -195,51 +209,102 @@ function M.projects_for(by_host, slug)
   return out
 end
 
+-- The latest thread that has the pull request, on any machine, or nil.
+local function thread_with(by_host, url)
+  local found
+  for _, data in pairs(by_host) do
+    for _, thread in ipairs(data.threads) do
+      if url_set(thread.prs)[url:lower()] and (not found or (thread.updatedAt or "") > (found.updatedAt or "")) then
+        found = thread
+      end
+    end
+  end
+  return found
+end
+
+local function machines(set)
+  return table.concat(vim.tbl_map(t3.host_label, vim.tbl_keys(set)), ", ")
+end
+
 -- Shows the message for editing and delivers it: on_sent(label) after T3 took
--- it. pr: { number, slug, base }.
-function M.send(target, pr, text, on_sent)
+-- it. pr: { url, number, slug, base }; build(new) returns the message, for a
+-- new thread or one that knows the pull request.
+function M.send(target, pr, build, on_sent)
   local ui = require("reviewr.ui")
+  if current_box and (current_box.sending or current_box.is_open()) then
+    local why = current_box.sending and "the last message is still on its way" or "the message is already open"
+    return vim.notify("reviewr: " .. why, vim.log.levels.WARN)
+  end
+  if target.new then
+    local thread = thread_with(target.known.by_host, pr.url)
+    if thread then
+      target.new, target.host, target.thread = nil, thread.host, thread
+    elseif next(target.known.loading) then
+      return vim.notify("reviewr: still reading the threads on " .. machines(target.known.loading)
+        .. "; one may have this pull request. Try again in a moment", vim.log.levels.WARN)
+    end
+  end
+
+  -- deliver(text, done): done(ok, err, unsure)
   local function compose(title, ready, deliver)
     local box
-    box = ui.compose(text, { title = title, ready = ready }, function(edited)
+    box = ui.compose(build(target.new), { title = title, ready = ready }, function(edited)
+      box.sending = true
       box.set_status("sending…", "ReviewrDim", true)
-      deliver(edited, function(ok, err, label)
-        if not ok then return box.set_status("not sent: " .. first_line(err), "ReviewrFail") end
-        box.close()
-        on_sent(label)
+      deliver(edited, function(ok, err, unsure)
+        box.sending = false
+        target.unsure = not ok and unsure or nil
+        if ok then
+          if box.is_open() then box.close() end
+          return on_sent(title)
+        end
+        local status = (unsure and "may have arrived, check the thread: " or "not sent: ") .. first_line(err)
+        if not box.is_open() then return vim.notify("reviewr: " .. status, vim.log.levels.ERROR) end
+        box.set_status(status, "ReviewrFail", unsure)
       end)
     end)
+    current_box = box
     return box
+  end
+  -- What to warn about before anything else, or nil.
+  local function doubt()
+    if target.unsure then return "the last one may have arrived: check the thread first" end
+    if target.new and next(target.known.failed) then
+      return "no full answer from " .. machines(target.known.failed) .. ": it may have a thread for this"
+    end
   end
 
   if not target.new then
     local thread = target.thread
     local label = thread.title .. " · " .. t3.host_label(target.host)
     local box = compose(label, false, function(edited, done)
-      t3.send(target.host, thread.id, edited, function(ok, err) done(ok, err, label) end)
+      t3.send(target.host, thread.id, edited, done)
     end)
     box.set_status("checking the thread…", "ReviewrDim", true)
     return t3.show(target.host, thread.id, function(now, err)
+      if box.sending then return end
+      if doubt() then return box.set_status(doubt(), "ReviewrFail") end
       if not now then return box.set_status("could not check the thread: " .. first_line(err), "ReviewrFail") end
       if now.waiting then return box.set_status("it asked you something: this would be the answer", "ReviewrFail") end
-      box.set_status(now.status == "running" and "working: this is its next turn" or "idle: starts at once")
+      box.set_status(AT_REST[now.status] and "idle: starts at once" or "working: this is its next turn")
     end)
   end
 
   local function start_in(project)
     if not project then return end
     local where = project.title .. " · " .. t3.host_label(project.host)
-    compose("New thread · " .. where, true, function(edited, done)
-      t3.start(project, { title = "Review PR #" .. pr.number, base = pr.base }, edited, function(id, err)
+    local box = compose("New thread · " .. where, true, function(edited, done)
+      t3.start(project, { title = "Review PR #" .. pr.number, base = pr.base }, edited, function(id, err, unsure)
         if id then
           target.new, target.host = nil, project.host
           target.thread = { id = id, title = "Review PR #" .. pr.number }
         end
-        done(id ~= nil, err, where)
+        done(id ~= nil, err, unsure)
       end)
     end)
+    if doubt() then box.set_status(doubt(), "ReviewrFail") end
   end
-  local projects = M.projects_for(target.by_host, pr.slug)
+  local projects = M.projects_for(target.known.by_host, pr.slug)
   if #projects == 0 then
     vim.notify("reviewr: no T3 project for " .. pr.slug .. "; S sends to an agent, y copies", vim.log.levels.WARN)
   elseif #projects == 1 then

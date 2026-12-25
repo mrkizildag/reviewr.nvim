@@ -1606,7 +1606,9 @@ printf '%s\n' "$*" >> "$T3CODE_HOME/calls"
 case "$2" in
   list) cat "$T3CODE_HOME/list.json" ;;
   show) cat "$T3CODE_HOME/show.json" ;;
-  send) [ ! -e "$T3CODE_HOME/broken" ] || { echo "server is not running" >&2; exit 1; }
+  send) [ ! -e "$T3CODE_HOME/slow" ] || sleep 1
+    [ ! -e "$T3CODE_HOME/lost" ] || { cat > "$T3CODE_HOME/stdin"; exit 255; }
+    [ ! -e "$T3CODE_HOME/broken" ] || { echo "server is not running" >&2; exit 1; }
     cat > "$T3CODE_HOME/stdin"; echo '{}' ;;
   start) cat > "$T3CODE_HOME/stdin"; echo '{"threadId":"new-1"}' ;;
 esac]])
@@ -1653,7 +1655,8 @@ local function in_view(text) return table.concat(picker_lines(), "\n"):find(text
 local function settled() return footer_text():find("refreshing", 1, true) == nil end
 
 test("the thread list joins every machine's threads and the pull requests no thread has; m shows merged ones", function()
-  machine("local", "widgets", { { "a", "Local one", { { 7, "open" } } }, { "s", "A subagent", { { 7, "open" } }, { parentThreadId = "a" } } })
+  machine("local", "widgets", { { "a", "Local one", { { 7, "open" } } }, { "s", "A subagent", { { 7, "open" } }, { parentThreadId = "a", relationshipToParent = "subagent" } },
+    { "f", "Forked one", { { 5, "open" } }, { parentThreadId = "a", relationshipToParent = "fork", updatedAt = "2019-01-01T00:00:00Z" } } })
   machine("box", "it's widgets", { { "b", "Remote one", { { 8, "open" } }, { updatedAt = "2021-01-01T00:00:00Z" } },
     { "c", "Done one", { { 6, "merged" } } }, { "d", "No PR", {} } })
   with_t3({ "local", "box" }, function()
@@ -1665,7 +1668,7 @@ test("the thread list joins every machine's threads and the pull requests no thr
     until_(settled, "both machines")
     local titles = vim.tbl_filter(function(l) return l:find(" one", 1, true) or l:find("^ %u%l+") end, picker_lines())
     eq(vim.tbl_map(function(l) return l:match("(%u%l+ one)") or vim.trim(l) end, titles),
-      { "Threads", "Remote one", "Local one", "Pull requests without a thread", "Loose one" })
+      { "Threads", "Remote one", "Local one", "Forked one", "Pull requests without a thread", "Loose one" })
     assert(in_view("box · it's widgets · 1 open"), "machine and project")
     press_keys("m")
     assert(in_view("Done one") and not in_view("No PR") and not in_view("A subagent"), "merged too")
@@ -1683,7 +1686,8 @@ test("a machine that doesn't answer is named and the others still list", functio
 end)
 
 -- Opens the thread list, picks the first thread and comments on b.txt.
-local function review_thread()
+local function review_thread(loose)
+  if loose then github.search_prs = function(cb) cb(loose) end end
   gh_stub(function(args) return view(tonumber(args[3])) end)
   reviewr.close()
   vim.cmd("cd " .. pr.clone)
@@ -1738,6 +1742,137 @@ test("Esc keeps the comments unsent, a waiting thread warns, and a failed send s
     eq(#store.unsent(), 1)
     press_keys("<Esc>")
     leave_pr_review()
+  end)
+end)
+
+local function sends(home)
+  return #vim.tbl_filter(function(l) return l:find("^thread send") end, vim.fn.readfile(home .. "/calls"))
+end
+-- Runs fn and returns what it notified.
+local function notified(fn)
+  local notify, seen = vim.notify, {}
+  vim.notify = function(text) table.insert(seen, text) end
+  local ok, err = pcall(fn, seen)
+  vim.notify = notify
+  if not ok then error(err, 0) end
+  return table.concat(seen, "\n")
+end
+
+test("leaving the box while the message is on its way doesn't let it go out twice", function()
+  local home = machine("box", "widgets", { { "b", "Remote one", { { 7, "open" } } } })
+  write(home .. "/slow", { "" })
+  with_t3({ "box" }, function()
+    review_thread()
+    local sent
+    reviewr.export("send", function(ok) sent = ok end)
+    until_(function() return in_box("idle") end, "the thread's state")
+    press_keys("<CR>")
+    press_keys("<Esc>")
+    local said = notified(function() reviewr.export("send") end)
+    assert(said:find("still on its way", 1, true), said)
+    until_(function() return sent end, "delivery")
+    eq({ sends(home), #store.unsent() }, { 1, 0 })
+    leave_pr_review()
+  end)
+end)
+
+test("a send that may have arrived is not called unsent, and the next box says so", function()
+  local home = machine("box", "widgets", { { "b", "Remote one", { { 7, "open" } } } })
+  write(home .. "/lost", { "" })
+  with_t3({ "box" }, function()
+    review_thread()
+    reviewr.export("send")
+    until_(function() return in_box("idle") end, "the thread's state")
+    press_keys("<CR>")
+    until_(function() return in_box("may have arrived") end, "the doubt")
+    press_keys("<CR>")
+    vim.wait(300)
+    eq(sends(home), 1, "Enter doesn't repeat it")
+    press_keys("<Esc>")
+    reviewr.export("send")
+    until_(function() return in_box("the last one may have arrived") end, "the warning")
+    press_keys("<Esc>")
+    leave_pr_review()
+  end)
+end)
+
+test("a busy thread isn't called idle, and copying first doesn't keep s from sending", function()
+  local home = machine("box", "widgets", { { "b", "Remote one", { { 7, "open" } }, { status = "queued" } } })
+  with_t3({ "box" }, function()
+    review_thread()
+    local copy = require("reviewr.clipboard").copy
+    require("reviewr.clipboard").copy = function() end
+    reviewr.export("clipboard")
+    require("reviewr.clipboard").copy = copy
+    reviewr.export("send")
+    until_(function() return in_box("working: this is its next turn") end, "the thread's state")
+    press_keys("<Esc>")
+    leave_pr_review()
+  end)
+end)
+
+test("a pull request gets no new thread while a machine that may have one hasn't answered", function()
+  local home = machine("box", "widgets", {})
+  with_t3({ "box" }, function()
+    local loose = pr_item(7, "Loose one", { repository = { nameWithOwner = "acme/widgets" } })
+    review_thread({ loose })
+    local known = t3.target().known
+    known.loading.box = true
+    local said = notified(function() reviewr.export("send") end)
+    assert(said:find("still reading the threads on box", 1, true), said)
+    known.loading.box, known.failed.box = nil, true
+    reviewr.export("send")
+    assert(in_box("no full answer from box"), footer_text())
+    press_keys("<Esc>")
+    known.by_host.box = t3.parse("\30" .. '{"id":"p","title":"w"}\n\n' .. vim.json.encode({ { threadId = "late", title = "Late",
+      status = "idle", pullRequests = { { host = "github.com", repository = "acme/widgets", number = 7, state = "open", url = loose.url } } } }), "box")
+    reviewr.export("send")
+    eq(t3.target().thread.id, "late", "the thread that turned up takes it")
+    assert(not table.concat(picker_lines(), "\n"):find("gh pr checkout", 1, true), "its branch is there already")
+    press_keys("<Esc>")
+    assert(not read(home .. "/calls"):find("thread start", 1, true))
+    leave_pr_review()
+  end)
+end)
+
+test("a pull request T3 missed the reopening of is listed under its thread", function()
+  local thread = { id = "a", title = "A", host = "local", prs = { { url = "https://github.com/acme/widgets/pull/7", state = "closed" } } }
+  local rows = require("reviewr.threads").rows({ ["local"] = { threads = { thread } } }, { pr_item(7, "T7") }, false)
+  eq({ #rows, rows[2].id }, { 2, "a" })
+end)
+
+test("a picker opened over another keeps the focus, and gives it back when it closes", function()
+  local first = ui.pick({ "one" }, { prompt = "first" }, function() end)
+  local second = ui.pick({ "two" }, { prompt = "second" }, function() end)
+  local turns = 0
+  local counter = vim.api.nvim_create_autocmd("WinEnter", { callback = function()
+    turns = turns + 1
+    assert(turns < 20, "the pickers take the focus from each other")
+  end })
+  vim.wait(100)
+  vim.api.nvim_del_autocmd(counter)
+  eq(vim.api.nvim_get_current_win(), second.win)
+  press_keys("<Esc>")
+  eq(vim.api.nvim_get_current_win(), first.win)
+  press_keys("<Esc>")
+end)
+
+test("a title with % shows as it is in the winbar", function()
+  t3.set_target({ host = "box", thread = { id = "b", title = "Fix 100% CPU %{1+1}" }, urls = {} })
+  local shown = vim.api.nvim_eval_statusline(ui.winbar(), {}).str
+  t3.set_target(nil)
+  assert(shown:find("Fix 100% CPU %{1+1}", 1, true), shown)
+end)
+
+test("a machine without T3 projects lists nothing and is not an error", function()
+  local home = machine("bare", "widgets", {})
+  sh("sqlite3 " .. home .. "/userdata/statev2.sqlite 'delete from projection_projects'")
+  with_t3({ "bare" }, function()
+    local got
+    t3.list("bare", function(data, err) got = { data, err } end)
+    until_(function() return got end, "the list")
+    eq({ #got[1].projects, got[2] }, { 0, nil })
+    assert(vim.fn.filereadable(home .. "/calls") == 0, "t3 is not asked about a project without a name")
   end)
 end)
 
@@ -1804,6 +1939,8 @@ test("the T3 action opens the thread's review in the reviews session, made the f
     { "window new", "new t3-reviews", "session inspect", "do session.select", "window new", "session inspect", "do session.select" })
   assert(calls[5]:find("-s t3-reviews ", 1, true) and calls[5]:find("-c ReviewrThreads thread:1", 1, true), calls[5])
   eq(calls[7], "do session.select session_id=session:9 window_id=window:4")
+  write(bin .. "/rex", { "#!/bin/sh", "echo '{}'" })
+  assert(vim.fn.system(open .. " 2>&1"):find("rex did not open a session", 1, true), "says what went wrong")
   vim.fn.system("PATH=" .. bin .. ":$PATH bash " .. plugin .. "/t3/open.sh 'x | qa'")
   eq(vim.v.shell_error, 2, "only a thread id reaches Neovim's command line")
 end)
