@@ -1786,16 +1786,24 @@ test("a merged pull request still shows its changes", function()
   leave_pr_review()
 end)
 
-test("the T3 action opens the thread's review in a new Rex session and brings it up", function()
+test("the T3 action opens the thread's review in the reviews session, made the first time, and brings it up", function()
   local bin, log = tcode.dir .. "/rexbin", tcode.dir .. "/rex.log"
   vim.fn.mkdir(bin, "p")
-  write(bin .. "/rex", { "#!/bin/sh", "echo \"$*\" >> " .. log, 'echo \'{ "session_id": "session:9" }\'' })
+  write(bin .. "/rex", { "#!/bin/sh", "echo \"$*\" >> " .. log, 
+    'if [ "$1 $2" = "window new" ] && [ ! -e ' .. log .. '.made ]; then exit 1; fi; touch ' .. log .. '.made',
+    'case "$1" in window) echo \'{"window_id":"window:4","block_ids":["block:1"],"revision":2}\' ;;',
+    'session) echo \'{ "session_id": "session:9", "windows": [ { "window_id": "window:1" } ] }\' ;;',
+    'new) echo \'{ "session_id": "session:9", "initial_windows": [ { "window_id": "window:4" } ] }\' ;; esac' })
   write(bin .. "/open", { "#!/bin/sh", "exit 0" })
   sh("chmod +x " .. bin .. "/*")
-  sh("PATH=" .. bin .. ":$PATH T3CODE_THREAD_ID=thread:1 bash " .. plugin .. "/t3/open.sh")
+  local open = "PATH=" .. bin .. ":$PATH T3CODE_THREAD_ID=thread:1 bash " .. plugin .. "/t3/open.sh"
+  sh(open)
+  sh(open)
   local calls = vim.fn.readfile(log)
-  assert(calls[1]:find("^new review ") and calls[1]:find("-c ReviewrThreads thread:1", 1, true), calls[1])
-  eq(calls[2], "do session.select session_id=session:9")
+  eq(vim.tbl_map(function(c) return c:match("^%S+ %S+") end, calls),
+    { "window new", "new t3-reviews", "session inspect", "do session.select", "window new", "session inspect", "do session.select" })
+  assert(calls[5]:find("-s t3-reviews ", 1, true) and calls[5]:find("-c ReviewrThreads thread:1", 1, true), calls[5])
+  eq(calls[7], "do session.select session_id=session:9 window_id=window:4")
   vim.fn.system("PATH=" .. bin .. ":$PATH bash " .. plugin .. "/t3/open.sh 'x | qa'")
   eq(vim.v.shell_error, 2, "only a thread id reaches Neovim's command line")
 end)
