@@ -22,6 +22,9 @@ M.defaults = {
     roots = {}, -- directories scanned two levels deep for clones of a PR's repository
     cache_dir = nil, -- nil => stdpath('cache')/reviewr/repos, where bare clones are made
   },
+  t3 = {
+    hosts = {}, -- machines whose T3 Code threads are listed: "local" and ssh names; none turns it off
+  },
   adapters = { "neovim-terminal", "tmux", "rex", "wezterm", "filesystem-inbox" },
   -- programs that count as agents, matched by executable name
   agents = { "claude", "codex", "opencode", "aider", "goose", "cline", "pi" },

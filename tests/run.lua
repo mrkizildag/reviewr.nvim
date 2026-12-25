@@ -1586,6 +1586,220 @@ test("in a bare clone, working-tree views say so and PR and commit views work", 
   github.run_async = gh_run_async
 end)
 
+-- Two machines with a fake t3 each: "local", and "box" behind a fake ssh that
+-- hands its words to a shell as sshd does. Each t3 logs its arguments and stdin.
+local t3 = require("reviewr.t3")
+local tcode = { dir = vim.fn.resolve(vim.fn.tempname()), path = vim.env.PATH, home = vim.env.HOME, t3home = vim.env.T3CODE_HOME }
+do
+  local function script(path, text)
+    vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+    write(path, vim.split(text, "\n"))
+    sh("chmod +x " .. path)
+  end
+  script(tcode.dir .. "/bin/ssh", [[#!/bin/sh
+while [ "$1" != "--" ]; do shift; done
+[ "$2" = down ] && { echo "ssh: connect to host down: timed out" >&2; exit 255; }
+export T3CODE_HOME="]] .. tcode.dir .. [[/$2"
+exec sh -c "$3"]])
+  script(tcode.dir .. "/bin/t3", [[#!/bin/sh
+printf '%s\n' "$*" >> "$T3CODE_HOME/calls"
+case "$2" in
+  list) cat "$T3CODE_HOME/list.json" ;;
+  show) cat "$T3CODE_HOME/show.json" ;;
+  send) [ ! -e "$T3CODE_HOME/broken" ] || { echo "server is not running" >&2; exit 1; }
+    cat > "$T3CODE_HOME/stdin"; echo '{}' ;;
+  start) cat > "$T3CODE_HOME/stdin"; echo '{"threadId":"new-1"}' ;;
+esac]])
+end
+-- threads: { id, title, prs = { { number, state } }, extra }
+local function machine(name, title, threads)
+  local home = tcode.dir .. "/" .. name
+  vim.fn.delete(home, "rf")
+  vim.fn.mkdir(home .. "/userdata", "p")
+  sh("sqlite3 " .. home .. "/userdata/statev2.sqlite " .. vim.fn.shellescape(
+    "create table projection_projects (project_id, title, workspace_root, deleted_at, archived_at);"
+    .. "insert into projection_projects values ('p-" .. name .. "', '" .. title:gsub("'", "''") .. "', '" .. pr.clone .. "', null, null),"
+    .. "('gone', 'gone', '/', '2020', null);"))
+  local rows = vim.tbl_map(function(t)
+    return vim.tbl_extend("force", { threadId = t[1], title = t[2], status = "completed", waitingForInput = false,
+      parentThreadId = vim.NIL, updatedAt = "2020-01-01T00:00:00Z", pullRequests = vim.tbl_map(function(p)
+        return { host = "github.com", repository = "acme/widgets", number = p[1], state = p[2],
+          url = "https://github.com/acme/widgets/pull/" .. p[1] }
+      end, t[3]) }, t[4] or {})
+  end, threads)
+  write(home .. "/list.json", { vim.json.encode(rows) })
+  if rows[1] then
+    write(home .. "/show.json", { vim.json.encode({ thread = vim.tbl_extend("force", rows[1], { pendingRequestCount = 0 }) }) })
+  end
+  return home
+end
+local function read(path) return table.concat(vim.fn.readfile(path), "\n") end
+local function until_(fn, what) assert(vim.wait(10000, fn, 10), "timed out: " .. what) end
+local function with_t3(hosts, fn)
+  local cfg = require("reviewr.config").get()
+  vim.env.PATH = tcode.dir .. "/bin:" .. tcode.path
+  vim.env.T3CODE_HOME = tcode.dir .. "/local"
+  cfg.t3.hosts, cfg.cache_dir = hosts, vim.fn.tempname()
+  local search, details = github.search_prs, github.pr_details
+  github.search_prs = function(cb) cb({}) end
+  github.pr_details = function() end
+  local ok, err = pcall(fn)
+  github.search_prs, github.pr_details = search, details
+  vim.env.PATH, vim.env.T3CODE_HOME = tcode.path, tcode.t3home
+  cfg.t3.hosts = {}
+  if not ok then error(err, 0) end
+end
+local function in_view(text) return table.concat(picker_lines(), "\n"):find(text, 1, true) ~= nil end
+local function settled() return footer_text():find("refreshing", 1, true) == nil end
+
+test("the thread list joins every machine's threads and the pull requests no thread has; m shows merged ones", function()
+  machine("local", "widgets", { { "a", "Local one", { { 7, "open" } } }, { "s", "A subagent", { { 7, "open" } }, { parentThreadId = "a" } } })
+  machine("box", "it's widgets", { { "b", "Remote one", { { 8, "open" } }, { updatedAt = "2021-01-01T00:00:00Z" } },
+    { "c", "Done one", { { 6, "merged" } } }, { "d", "No PR", {} } })
+  with_t3({ "local", "box" }, function()
+    github.search_prs = function(cb)
+      cb({ pr_item(7, "Has a thread", { repository = { nameWithOwner = "acme/widgets" } }),
+        pr_item(9, "Loose one", { repository = { nameWithOwner = "acme/widgets" } }) })
+    end
+    reviewr.open_pr()
+    until_(settled, "both machines")
+    local titles = vim.tbl_filter(function(l) return l:find(" one", 1, true) or l:find("^ %u%l+") end, picker_lines())
+    eq(vim.tbl_map(function(l) return l:match("(%u%l+ one)") or vim.trim(l) end, titles),
+      { "Threads", "Remote one", "Local one", "Pull requests without a thread", "Loose one" })
+    assert(in_view("box · it's widgets · 1 open"), "machine and project")
+    press_keys("m")
+    assert(in_view("Done one") and not in_view("No PR") and not in_view("A subagent"), "merged too")
+    press_keys("<Esc>")
+  end)
+end)
+
+test("a machine that doesn't answer is named and the others still list", function()
+  machine("local", "widgets", { { "a", "Local one", { { 7, "open" } } } })
+  with_t3({ "local", "down" }, function()
+    reviewr.open_pr()
+    until_(function() return footer_text():find("down: ssh: connect", 1, true) and in_view("Local one") end, "the error")
+    press_keys("<Esc>")
+  end)
+end)
+
+-- Opens the thread list, picks the first thread and comments on b.txt.
+local function review_thread()
+  gh_stub(function(args) return view(tonumber(args[3])) end)
+  reviewr.close()
+  vim.cmd("cd " .. pr.clone)
+  reviewr.open_pr()
+  until_(settled, "the list")
+  press_keys("<CR>")
+  until_(function() return t3.target() ~= nil end, "the review")
+  reviewr.add_comment({ file = "b.txt", side = "right", start = 1,
+    at = vim.trim(pr.git("rev-parse refs/reviewr/pr/7")), body = "Don't say `$(hello)`" })
+end
+local function in_box(text) return footer_text():find(text, 1, true) ~= nil end
+
+test("s shows the message, and Enter sends it as edited to the thread on its own machine, once", function()
+  machine("local", "widgets", {})
+  local home = machine("box", "widgets", { { "thread:b'1", "Remote one", { { 7, "open" } } } })
+  with_t3({ "local", "box" }, function()
+    review_thread()
+    local result
+    reviewr.export("send", function(...) result = { ... } end)
+    until_(function() return in_box("idle: starts at once") end, "the thread's state")
+    assert(vim.fn.filereadable(home .. "/stdin") == 0, "nothing sent before Enter")
+    vim.api.nvim_buf_set_lines(0, -1, -1, false, { "Thanks!" })
+    press_keys("<CR>")
+    until_(function() return result end, "delivery")
+    eq({ result[1], result[2] }, { true, 1 })
+    eq(read(home .. "/stdin"), table.concat({ "Code review comments from my editor:",
+      "Pull request: https://github.com/acme/widgets/pull/7 (branch feat into main)", "",
+      "1. b.txt:1", "   > hello", "   Comment: Don't say `$(hello)`", "",
+      "Make the requested changes and answer any questions. Reply per item.", "Thanks!" }, "\n"))
+    assert(read(home .. "/calls"):find("thread send thread:b'1 - --json", 1, true), read(home .. "/calls"))
+    local ok, why = reviewr.export("send")
+    eq({ ok, why }, { false, "no new comments on this pull request" })
+    leave_pr_review()
+    eq(t3.target(), nil, "closing forgets the thread")
+  end)
+end)
+
+test("Esc keeps the comments unsent, a waiting thread warns, and a failed send stays open", function()
+  local home = machine("box", "widgets", { { "b", "Remote one", { { 7, "open" } } } })
+  write(home .. "/show.json", { (read(home .. "/show.json"):gsub('"pendingRequestCount":0', '"pendingRequestCount":1')) })
+  with_t3({ "box" }, function()
+    review_thread()
+    reviewr.export("send")
+    until_(function() return in_box("it asked you something") end, "the warning")
+    press_keys("<Esc>")
+    eq(#store.unsent(), 1)
+    write(home .. "/broken", { "" })
+    reviewr.export("send")
+    until_(function() return in_box("it asked you something") end, "the warning again")
+    press_keys("<CR>")
+    until_(function() return in_box("not sent: server is not running") end, "the failure")
+    eq(#store.unsent(), 1)
+    press_keys("<Esc>")
+    leave_pr_review()
+  end)
+end)
+
+test("comments made outside the pull request don't go to its thread", function()
+  machine("box", "widgets", { { "b", "Remote one", { { 7, "open" } } } })
+  with_t3({ "box" }, function()
+    review_thread()
+    store.clear()
+    reviewr.set_scope("commit", { commit = "HEAD" })
+    reviewr.add_comment({ file = "a.txt", side = "right", start = 1, body = "elsewhere" })
+    local ok, why = reviewr.export("send")
+    eq({ ok, why }, { false, "no new comments on this pull request" })
+    reviewr.open({ "HEAD" })
+    eq(t3.target(), nil, "another review forgets the thread")
+    leave_pr_review()
+  end)
+end)
+
+test("sending on a pull request without a thread starts one in its project, in a worktree", function()
+  local home = machine("box", "widgets", {})
+  with_t3({ "box" }, function()
+    github.search_prs = function(cb) cb({ pr_item(7, "Loose one", { repository = { nameWithOwner = "acme/widgets" } }) }) end
+    review_thread()
+    local sent
+    reviewr.export("send", function(ok) sent = ok end)
+    press_keys("<CR>")
+    until_(function() return sent end, "the new thread")
+    assert(read(home .. "/calls"):find("thread start p-box - --title Review PR #7 --worktree main --json", 1, true), read(home .. "/calls"))
+    assert(read(home .. "/stdin"):find("gh pr checkout 7", 1, true))
+    eq(t3.target().thread.id, "new-1", "the next send goes to that thread")
+    leave_pr_review()
+  end)
+end)
+
+test("a merged pull request still shows its changes", function()
+  pr.push("checkout -q main")
+  local before = vim.trim(pr.push("rev-parse HEAD"))
+  pr.push("merge -q --no-ff -m merged feat")
+  pr.push("push -q origin main")
+  sh("git -C " .. pr.origin .. " config uploadpack.allowAnySHA1InWant true")
+  gh_stub(function() return view(7, { state = "MERGED", baseRefOid = before }) end)
+  reviewr.close()
+  vim.cmd("cd " .. pr.clone)
+  assert(reviewr.set_scope("pr", { pr = 7 }))
+  assert(vim.tbl_contains(files_shown(), "b.txt"))
+  leave_pr_review()
+end)
+
+test("the T3 action opens the thread's review in a new Rex session and brings it up", function()
+  local bin, log = tcode.dir .. "/rexbin", tcode.dir .. "/rex.log"
+  vim.fn.mkdir(bin, "p")
+  write(bin .. "/rex", { "#!/bin/sh", "echo \"$*\" >> " .. log, 'echo \'{ "session_id": "session:9" }\'' })
+  write(bin .. "/open", { "#!/bin/sh", "exit 0" })
+  sh("chmod +x " .. bin .. "/*")
+  sh("PATH=" .. bin .. ":$PATH T3CODE_THREAD_ID=thread:1 bash " .. plugin .. "/t3/open.sh")
+  local calls = vim.fn.readfile(log)
+  assert(calls[1]:find("^new review ") and calls[1]:find("-c ReviewrThreads thread:1", 1, true), calls[1])
+  eq(calls[2], "do session.select session_id=session:9")
+  vim.fn.system("PATH=" .. bin .. ":$PATH bash " .. plugin .. "/t3/open.sh 'x | qa'")
+  eq(vim.v.shell_error, 2, "only a thread id reaches Neovim's command line")
+end)
+
 test("close drops comments and the review tab, even as the only tab", function()
   vim.cmd("tabonly")
   reviewr.add_comment({ file = "g.lua", start = 1, body = "x" })

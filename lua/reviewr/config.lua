@@ -28,6 +28,10 @@ local function validate(opts)
       error("reviewr: invalid agents " .. vim.inspect(opts.agents))
     end
   end
+  local hosts = (opts.t3 or {}).hosts
+  if hosts ~= nil and not (type(hosts) == "table" and vim.iter(hosts):all(function(h) return type(h) == "string" end)) then
+    error("reviewr: invalid t3.hosts " .. vim.inspect(hosts))
+  end
   if opts.private_ref_prefix then
     if type(opts.private_ref_prefix) ~= "string" or not opts.private_ref_prefix:match("^refs/reviewr") then
       error("reviewr: invalid private_ref_prefix " .. tostring(opts.private_ref_prefix))

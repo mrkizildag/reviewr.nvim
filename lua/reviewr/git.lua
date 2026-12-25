@@ -81,4 +81,10 @@ function M.head(cwd)
   return M.rev_parse("HEAD", cwd)
 end
 
+-- "owner/name" of a github.com remote URL, lowercased, or nil.
+function M.github_slug(url)
+  local slug = url:lower():gsub("/+$", ""):gsub("%.git$", ""):match("github%.com[:/]([^/:]+/[^/]+)$")
+  return slug
+end
+
 return M

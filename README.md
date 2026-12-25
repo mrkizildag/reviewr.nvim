@@ -129,6 +129,7 @@ nvim -c 'cd /path/repo' -c 'ReviewrOpen HEAD feature'
 | `:ReviewrOpen [base] [head] [label]` | open a review; no args reviews uncommitted changes, `{base}` alone reviews the working tree against its merge base with base, `{base} {head}` diffs the commits of head against its merge base with base |
 | `:ReviewrScope {scope}` | switch scope: `uncommitted`, `staged`, `branch` (the working tree against its merge base with the default branch, or the base picked with `gb`), `turn`, `commit {sha}`, `pr {number}` (a pull request of this repository against its merge base, fetched without checking it out; a PR whose branch is checked out in a worktree opens that worktree's branch view instead) |
 | `:ReviewrPR [arg]` | review a pull request: `{number}`, `owner/repo#{number}` or a PR URL. Without an argument, pick among the open PRs you authored or were asked to review, from any directory. Needs the `gh` CLI |
+| `:ReviewrThreads [id]` | pick a T3 Code thread and review its pull requests; with an id, those of that thread on this machine |
 | `:[range]ReviewrComment {text}` | comment on the current line or range |
 | `:ReviewrTurn` | snapshot the working tree as the turn baseline |
 | `:ReviewrExport {clipboard\|send\|inbox}` | export all comments (all-or-none) |
@@ -175,6 +176,30 @@ require("reviewr").setup({ pr = { roots = { "~/projects" } } })
 ```
 
 With the Rex module, cmd+shift+r (`pr_key`) shows or hides a PR review kept apart from cmd+r's, opened on `:ReviewrPR` the first time and paired with the agent when pressed in an agent's terminal.
+
+## T3 Code threads
+
+Review the pull requests of your [T3 Code](https://github.com/pingdotgg/t3code) threads and send the comments back to the thread. Name the machines your threads live on:
+
+```lua
+require("reviewr").setup({ t3 = { hosts = { "local", "devbox" } } }) -- "local" and ssh host names
+```
+
+`:ReviewrPR` (cmd+shift+r in Rex) and `:ReviewrThreads` then list the threads with open pull requests from every machine, then your open pull requests no thread has. Enter opens the review, or the thread's pull requests when several are open; `m` shows merged and closed ones too. The last list shows at once and refreshes in the background.
+
+In the review, `s` shows the message for a last look and says what the thread is doing. Edit it like any buffer; Enter in normal mode sends it, Esc goes back. T3 has no drafts: an idle thread starts at once, a working one takes it as its next turn, and one that asked you something takes it as the answer, which the box warns about. Only comments made on that pull request and not sent before go out. On a pull request without a thread, sending starts one in the T3 project of its repository, in a new worktree. `S` still sends to an agent in a terminal.
+
+Each machine needs `t3`, `sqlite3` and `bash`, and the others passwordless ssh. T3's project list is read from its database, since no command prints it.
+
+### A button in T3 Code
+
+Add an action in **Settings → Projects → Actions** with this command; it opens the thread's pull requests in a Rex session and switches the Rex app to it:
+
+```sh
+"$HOME/.local/share/nvim/lazy/reviewr.nvim/t3/open.sh"
+```
+
+For a thread on another machine it runs there: that machine needs this plugin and Rex, and your Rex app must be connected to it. Client actions need Remote Control turned on in the app. `REVIEWR_REX_CLIENT` names the app when several are connected. `script.<id>.run` binds the action to a key.
 
 ## Agents
 

@@ -17,6 +17,9 @@ local EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 local chosen_base
 -- the PR the pr scope shows, for refresh to fetch again
 local current_pr
+-- the PR last opened: { url, number, slug, branch, base }, and `tree`, the
+-- worktree its branch is checked out in, if any
+local reviewed_pr
 
 -- open: mark the turn baseline whenever a review opens; agent: when a
 -- watched agent starts working; auto: agent inside Rex, else open
@@ -71,6 +74,13 @@ local function watch_agent(cand)
   rex.watch(cand.meta.session, cand.id, { state = cand.state, label = cand.label, cb = on_agent })
 end
 
+-- The T3 thread `s` sends to, or nil. An agent this review was opened for
+-- comes before starting a new thread.
+function M.thread_target()
+  local target = require("reviewr.t3").target()
+  return target and not (target.new and paired()) and target or nil
+end
+
 M._on_agent = on_agent
 M.paired = paired
 
@@ -93,6 +103,10 @@ function M.setup(opts)
   })
   vim.api.nvim_create_user_command("ReviewrPR", function(o) M.open_pr(o.args ~= "" and o.args or nil) end,
     { nargs = "?" })
+  vim.api.nvim_create_user_command("ReviewrThreads", function(o)
+    local threads = require("reviewr.threads")
+    if o.args ~= "" then threads.open(o.args) else threads.pick() end
+  end, { nargs = "?" })
   vim.api.nvim_create_user_command("ReviewrComment", function(o)
     M.add_comment({ body = o.args, start = o.line1, ["end"] = o.line2 })
     require("reviewr.ui").redraw()
@@ -364,9 +378,16 @@ local function start(repo, base_ref, head_ref, scope_name, label)
   return shown
 end
 
+-- The next comments and sends have nothing to do with the PR or its thread.
+local function forget_pr()
+  reviewed_pr = nil
+  require("reviewr.t3").set_target(nil)
+end
+
 function M.open(args)
   if type(args) == "string" then args = vim.split(args, "%s+", { trimempty = true }) end
   if type(args) ~= "table" then args = {} end
+  forget_pr()
   local repo = root()
   local base_ref = args[1] or "HEAD"
   local head_ref = args[2] -- nil => working tree
@@ -384,19 +405,13 @@ local function notify_warn(msg)
   return nil, msg
 end
 
--- "owner/name" of a github.com remote URL, lowercased, or nil.
-local function slug_of(url)
-  local slug = url:lower():gsub("/+$", ""):gsub("%.git$", ""):match("github%.com[:/]([^/:]+/[^/]+)$")
-  return slug
-end
-
 -- The remotes of repo whose URL is slug's repository, origin first.
 local function remotes_for(repo, slug)
   local r = git.run_sync({ "config", "--get-regexp", "^remote\\..*\\.url$" }, { cwd = repo })
   local found = {}
   for _, l in ipairs(r.stdout) do
     local name, url = l:match("^remote%.(.+)%.url (.*)$")
-    if name and slug_of(url) == slug:lower() then table.insert(found, name) end
+    if name and git.github_slug(url) == slug:lower() then table.insert(found, name) end
   end
   table.sort(found, function(a, b) return a == "origin" and b ~= "origin" end)
   return found
@@ -422,7 +437,7 @@ end
 -- Fetches the PR's head and base into private refs; the user's own refs are
 -- left alone. with_head = false when a local worktree stands in for the head.
 local function fetch_pr(repo, pr, with_head)
-  local args = { "fetch", "--quiet", "--no-tags", pr.remote, "+refs/heads/" .. pr.base .. ":" .. pr.base_ref }
+  local args = { "fetch", "--quiet", "--no-tags", pr.remote, "+" .. (pr.base_oid or ("refs/heads/" .. pr.base)) .. ":" .. pr.base_ref }
   if with_head then table.insert(args, "+refs/pull/" .. pr.number .. "/head:" .. pr.head_ref) end
   local r = git.run_sync(args, { cwd = repo, timeout = 120000 })
   if r.ok then return true end
@@ -448,6 +463,8 @@ local function open_pr_scope(repo, opts)
     number = view.number,
     title = view.title,
     base = view.baseRefName,
+    -- a merged head is in its base branch, so compare with the base as it was
+    base_oid = view.state == "MERGED" and view.baseRefOid or nil,
     remote = (slug and remotes_for(repo, slug)[1]) or "origin",
     head_ref = prefix .. "/pr/" .. view.number,
     base_ref = prefix .. "/pr-base/" .. view.number,
@@ -458,6 +475,7 @@ local function open_pr_scope(repo, opts)
   local ok, ferr = fetch_pr(repo, pr, not wt)
   if not ok then return notify_warn(ferr) end
   local base, head
+  local opened = { url = view.url, number = view.number, slug = slug, branch = view.headRefName, base = view.baseRefName, tree = wt }
   if wt then
     base = git.rev_parse(pr.base_ref, wt)
     local mb = base and git.run_sync({ "merge-base", base, "HEAD" }, { cwd = wt })
@@ -473,6 +491,8 @@ local function open_pr_scope(repo, opts)
     if not start(repo, base, head, "pr", pr_label(pr)) then return nil end
     current_pr = pr
   end
+  reviewed_pr = opened
+  require("reviewr.t3").opened_pr(opened.url)
   events.emit("ScopeChanged", { scope = scope_mod.get() })
   return scope_mod.get()
 end
@@ -517,7 +537,7 @@ end
 
 -- "3h ago" for an ISO 8601 UTC timestamp. Both wall clocks are read the same
 -- way, so the zone cancels out.
-local function ago(iso)
+function M.ago(iso)
   local y, mo, d, h, mi, s = (iso or ""):match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
   if not y then return nil end
   local then_ = os.time({ year = y, month = mo, day = d, hour = h, min = mi, sec = s, isdst = false })
@@ -570,7 +590,7 @@ function M.pr_details_lines(d)
   if d.mergeable == "CONFLICTING" then table.insert(badges, { "Conflicts", "ReviewrBadgeConflicts" }) end
   add("")
   add(ui.icon("branch") .. " " .. (d.headRefName or "?") .. " → " .. (d.baseRefName or "?"), "ReviewrDim")
-  local updated = ago(d.updatedAt)
+  local updated = M.ago(d.updatedAt)
   add(ui.icon("user") .. " " .. (d.author and d.author.login or "?") .. (updated and (" · updated " .. updated) or ""),
     "ReviewrDim")
   add_pieces({ { "+" .. (d.additions or 0), "ReviewrAdded" }, { "-" .. (d.deletions or 0), "ReviewrRemoved" },
@@ -625,7 +645,7 @@ end
 
 -- Two-line row for a PR: state icon and title, then repo (when slug_of is
 -- given), #number, author and age, dimmed.
-local function pr_row(slug_of)
+function M.pr_row(slug_of)
   local ui = require("reviewr.ui")
   return function(pr)
     local icon = pr.isDraft and { ui.icon("pr_draft"), "ReviewrDim" } or { ui.icon("pr_open"), "ReviewrOk" }
@@ -633,7 +653,7 @@ local function pr_row(slug_of)
     if slug_of then table.insert(meta, { slug_of(pr), "ReviewrDim" }) end
     table.insert(meta, { "#" .. pr.number, "ReviewrNumber" })
     table.insert(meta, { pr.author and pr.author.login or "?", "ReviewrDim" })
-    local age = ago(pr.updatedAt)
+    local age = M.ago(pr.updatedAt)
     if age then table.insert(meta, { age, "ReviewrDim" }) end
     local second = { { "  " } }
     for i, m in ipairs(meta) do
@@ -651,7 +671,7 @@ local function load_details(pr, slug, dir, cb)
   local cache = require("reviewr.cache")
   local file = cache.details_path(pr.url)
   local hit = cache.read(file)
-  if hit and hit.details and hit.updatedAt == pr.updatedAt then return cb(hit.details) end
+  if hit and hit.details and pr.updatedAt and hit.updatedAt == pr.updatedAt then return cb(hit.details) end
   require("reviewr.github").pr_details(pr.number, slug, dir, function(details, err)
     if details then cache.write(file, { updatedAt = pr.updatedAt, details = details }) end
     cb(details, err)
@@ -661,6 +681,14 @@ end
 local function details_preview(details)
   local lines, marks, mark, badges = M.pr_details_lines(details)
   return lines, { markdown = true, highlights = marks, mark = mark, badges = badges }
+end
+
+-- A picker preview for a PR outside the current repository.
+function M.preview_pr(pr, done)
+  load_details(pr, pr.slug or pr.repository.nameWithOwner, nil, function(details, err)
+    if not details then return done({ "Could not load details: " .. tostring(err) }) end
+    done(details_preview(details))
+  end)
 end
 
 local CHECKS_MARK = {
@@ -715,7 +743,7 @@ local function pr_picker(spec)
   local handle = ui.pick(cached and items_for(cached) or { { note = "Loading pull requests…" } }, {
     prompt = ui.title("pr_open", "Pull requests"),
     action = "review",
-    render_item = pr_row(spec.slug_of),
+    render_item = M.pr_row(spec.slug_of),
     key = function(pr) return pr.url end,
     stamp = function(pr) return pr.updatedAt or "" end,
     mark = function(pr) return CHECKS_MARK[pr.checks] end,
@@ -792,7 +820,7 @@ local function clone_of(slug)
   return dir
 end
 
-local function open_pr_in(slug, number)
+function M.open_pr_in(slug, number)
   local here = root()
   local dir = here
   if #remotes_for(here, slug) == 0 then
@@ -808,6 +836,7 @@ end
 -- one, picks among the open PRs I authored or was asked to review.
 function M.open_pr(arg)
   if not arg then
+    if #config_mod.get().t3.hosts > 0 then return require("reviewr.threads").pick() end
     pr_picker({
       cache_file = require("reviewr.cache").list_path(nil),
       fetch = require("reviewr.github").search_prs,
@@ -824,7 +853,7 @@ function M.open_pr(arg)
       end,
       slug_of = function(pr) return pr.repository.nameWithOwner end,
       empty = "No open pull requests of yours",
-      on_choice = function(pr) open_pr_in(pr.repository.nameWithOwner, pr.number) end,
+      on_choice = function(pr) M.open_pr_in(pr.repository.nameWithOwner, pr.number) end,
     })
     return
   end
@@ -833,7 +862,7 @@ function M.open_pr(arg)
   local slug, number = arg:match("^([%w_.-]+/[%w_.-]+)#(%d+)$")
   if not slug then slug, number = arg:match("github%.com/([^/]+/[^/]+)/pull/(%d+)") end
   if not slug then return notify_warn("usage: ReviewrPR [number | owner/repo#number | pull request URL]") end
-  return open_pr_in(slug, tonumber(number))
+  return M.open_pr_in(slug, tonumber(number))
 end
 
 -- Picks one of the last 100 commits on HEAD and reviews just that commit.
@@ -904,6 +933,7 @@ function M.add_comment(input)
     start = startl,
     ["end"] = input["end"] or startl,
     body = input.body or "",
+    pr = reviewed_pr and (scope.name == "pr" or repo == reviewed_pr.tree) and reviewed_pr.url or nil,
   })
   if baseline_trigger() == "first_comment" and not turn.last_turn_sha(repo, turn_scope()) then
     turn.mark_turn({ repo = repo, scope = turn_scope() })
@@ -1000,8 +1030,12 @@ local function quote(repo, c)
   return out
 end
 
-local function message(comments)
+-- pr: the pull request to name, for an agent that may have several.
+local function message(comments, pr)
   local lines = { "Code review comments from my editor:" }
+  if pr then
+    table.insert(lines, "Pull request: " .. pr.url .. " (branch " .. pr.branch .. " into " .. pr.base .. ")")
+  end
   for i, c in ipairs(comments) do
     local range = c.start == c["end"] and tostring(c.start) or (c.start .. "-" .. c["end"])
     vim.list_extend(lines, { "", i .. ". " .. c.file .. ":" .. range })
@@ -1010,6 +1044,24 @@ local function message(comments)
   end
   vim.list_extend(lines, { "", "Make the requested changes and answer any questions. Reply per item." })
   return table.concat(lines, "\n")
+end
+
+-- Sends the comments made on the open pull request, those not sent yet, to its
+-- T3 thread. T3 runs what it gets, so nothing goes twice or to another PR's thread.
+local function export_to_thread(target, comments, finish)
+  local mine = vim.tbl_filter(function(c) return c.pr == reviewed_pr.url and not c.sent end, comments)
+  if #mine == 0 then return finish(false, "no new comments on this pull request") end
+  local bodies = vim.tbl_map(function(c) return c.body end, mine)
+  local text = message(mine, reviewed_pr)
+  if target.new then
+    text = text .. "\nCheck the branch out first: gh pr checkout " .. reviewed_pr.number
+  end
+  require("reviewr.threads").send(target, reviewed_pr, text, function(label)
+    -- one edited while the message was on its way still has to go out
+    for i, c in ipairs(mine) do c.sent = c.body == bodies[i] end
+    events.emit("Exported", { target = "t3", label = label, count = #mine })
+    finish(true, #mine, label)
+  end)
 end
 
 -- Exports every comment, or none. Reports ok, the count (or the failure
@@ -1035,6 +1087,12 @@ function M.export(target, cb, opts)
       events.emit("ExportFailed", { reason = reason, comment = c })
       return finish(false, reason)
     end
+  end
+  local thread = M.thread_target()
+  if target == "send" and thread and not opts.pick then
+    export_to_thread(thread, comments, finish)
+    if result then return unpack(result) end
+    return true, #comments, "pending"
   end
   local text = message(comments)
   local function delivered(tname, label, cand)
@@ -1073,6 +1131,7 @@ end
 
 function M.close()
   store.clear()
+  forget_pr()
   require("reviewr.rex").unwatch_all()
   -- a Neovim started only for this review (cmd+r in Rex) has nothing left to show
   if vim.g.reviewr_standalone then return vim.cmd("qall!") end

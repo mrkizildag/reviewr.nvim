@@ -2,7 +2,7 @@
 local M = {}
 
 local PR_FIELDS = "number,title,headRefName,baseRefName,author,updatedAt,isDraft,url"
-local VIEW_FIELDS = "number,title,baseRefName,headRefName,headRepository,headRepositoryOwner,url"
+local VIEW_FIELDS = "number,title,state,baseRefOid,baseRefName,headRefName,headRepository,headRepositoryOwner,url"
 local DETAIL_FIELDS = "number,title,state,isDraft,author,headRefName,baseRefName,reviewDecision,mergeable,"
   .. "additions,deletions,changedFiles,statusCheckRollup,body,url,updatedAt"
 local PR_FRAGMENT = "fragment pr on PullRequest { number title url isDraft updatedAt reviewDecision "
