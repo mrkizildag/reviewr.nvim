@@ -482,7 +482,9 @@ local function open_pr_scope(repo, opts)
     if not (mb and mb.ok and mb.stdout[1]) then return notify_warn("no merge base with " .. pr.base) end
     chosen_base = pr.base_ref
     current_pr = nil
-    vim.notify("reviewr: " .. view.headRefName .. " is checked out in " .. wt .. "; reviewing it there", vim.log.levels.INFO)
+    -- a message wider than the screen would stop at "Press ENTER"
+    local notice = "reviewr: reviewing it where it is checked out, " .. vim.fn.pathshorten(vim.fn.fnamemodify(wt, ":~"))
+    vim.notify(require("reviewr.ui").truncate(notice, math.max(20, vim.o.columns - 15)), vim.log.levels.INFO)
     if not start(wt, mb.stdout[1], nil, "branch", "branch vs " .. pr.base .. " (PR #" .. pr.number .. ")") then return nil end
   else
     local cerr
