@@ -400,6 +400,51 @@ function M.confirm(title, message, on_yes)
   return win
 end
 
+-- ---------- compose ----------
+
+-- The message about to be sent, for a last look: Enter in normal mode calls
+-- on_send(text), Esc closes. opts: title, ready (false holds Enter back until
+-- set_status). Returns { set_status(text, hl, busy), close, is_open }.
+function M.compose(text, opts, on_send)
+  local origin = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(text, "\n", { plain = true }))
+  local width = math.max(20, math.min(100, vim.o.columns - 4))
+  local height = math.max(3, math.min(vim.api.nvim_buf_line_count(buf) + 2, vim.o.lines - 6))
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = "editor", width = width, height = height,
+    col = math.floor((vim.o.columns - width) / 2), row = math.max(0, math.floor((vim.o.lines - height - 2) / 2)),
+    style = "minimal", border = "rounded",
+    title = " → " .. M.truncate(opts.title, width - 6) .. " ", title_pos = "left",
+  })
+  vim.wo[win].winhl = "Normal:Normal,FloatBorder:ReviewrPanelBorder"
+  vim.wo[win].wrap, vim.wo[win].linebreak = true, true
+  local busy = not opts.ready
+  local handle = {}
+  function handle.is_open() return vim.api.nvim_win_is_valid(win) end
+  function handle.set_status(status, hl, is_busy)
+    busy = is_busy == true
+    if not handle.is_open() then return end
+    local footer = { { " ↵ send  i edit  esc back ", "ReviewrDim" } }
+    if status then table.insert(footer, { M.truncate(status, width - 30) .. " ", hl or "ReviewrDim" }) end
+    vim.api.nvim_win_set_config(win, { footer = footer, footer_pos = "left" })
+  end
+  function handle.close()
+    if handle.is_open() then vim.api.nvim_win_close(win, true) end
+    if vim.api.nvim_win_is_valid(origin) then vim.api.nvim_set_current_win(origin) end
+  end
+  handle.set_status(nil, nil, busy)
+  local function map(key, fn) vim.keymap.set("n", key, fn, { buffer = buf, silent = true, nowait = true }) end
+  map("<CR>", function()
+    if not busy then on_send(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")) end
+  end)
+  map("<Esc>", handle.close)
+  map("q", handle.close)
+  return handle
+end
+
 -- ---------- pick ----------
 
 local BACKDROP_Z, PICK_Z = 55, 60
@@ -489,8 +534,13 @@ end
 --                     the editor is wide enough; done(lines, { markdown?,
 --                     highlights?, mark?, badges? }); a mark given there replaces
 --                     opts.mark; badges ({ text, hl } pills) go at the top right.
+--   keys              key -> { what it does, fn }: more keys for the list
 -- An item that is a table with a `heading` or `note` string (and an optional
 -- `hl`) is a static row: shown, never selected.
+-- The windows of the open pickers. Only the last holds the focus: two would take
+-- it from each other forever.
+local picker_wins = {}
+
 local function open_pick(all_items, opts, on_choice, release)
   opts = opts or {}
   local items = all_items
@@ -558,7 +608,9 @@ local function open_pick(all_items, opts, on_choice, release)
 
   local status
   local function footer(side)
-    local chunks = { { " ↵ " .. (opts.action or "select") .. "  / search  esc close" .. (side and "  ^d ^u scroll" or "") .. " ", "ReviewrDim" } }
+    local extra = ""
+    for key, spec in pairs(opts.keys or {}) do extra = extra .. "  " .. key .. " " .. spec[1] end
+    local chunks = { { " ↵ " .. (opts.action or "select") .. "  / search" .. extra .. "  esc close" .. (side and "  ^d ^u scroll" or "") .. " ", "ReviewrDim" } }
     if status then table.insert(chunks, { status[1] .. " ", status[2] }) end
     return chunks
   end
@@ -847,14 +899,18 @@ local function open_pick(all_items, opts, on_choice, release)
   local function finish(choice)
     if done then return end
     done = true
+    picker_wins = vim.tbl_filter(function(w) return w ~= win end, picker_wins)
     vim.api.nvim_del_augroup_by_id(group)
     if vim.fn.mode() == "i" then vim.cmd.stopinsert() end
     for _, w in pairs({ win = win, panel = panel_win, search = search_win, backdrop = backdrop }) do
       if vim.api.nvim_win_is_valid(w) then vim.api.nvim_win_close(w, true) end
     end
     release()
+    local below = picker_wins[#picker_wins]
+    if below and vim.api.nvim_win_is_valid(below) then vim.api.nvim_set_current_win(below) end
     on_choice(choice)
   end
+  table.insert(picker_wins, win)
   local function map(keys, fn)
     for _, key in ipairs(keys) do
       vim.keymap.set("n", key, fn, { buffer = buf, silent = true, nowait = true })
@@ -872,6 +928,7 @@ local function open_pick(all_items, opts, on_choice, release)
   map({ "G" }, function() local k = step(#entries + 1, -1); if k then focus(k) end end)
   map({ "<CR>" }, function() if sel then finish(items[sel]) end end)
   map({ "q" }, function() finish(nil) end)
+  for key, spec in pairs(opts.keys or {}) do map({ key }, spec[2]) end
 
   local function close_search()
     vim.cmd.stopinsert()
@@ -941,7 +998,7 @@ local function open_pick(all_items, opts, on_choice, release)
       if done then return end
       if not vim.api.nvim_win_is_valid(win) then return finish(nil) end
       local cur = vim.api.nvim_get_current_win()
-      if cur == win or cur == search_win then return end
+      if cur == win or cur == search_win or picker_wins[#picker_wins] ~= win then return end
       if vim.fn.mode() == "i" then vim.cmd.stopinsert() end
       vim.api.nvim_set_current_win(win)
     end)
@@ -1059,7 +1116,9 @@ end
 function M.winbar()
   local n = require("reviewr.store").count()
   local s = require("reviewr.scope").get()
-  local agent = require("reviewr").paired()
+  local thread = require("reviewr").thread_target()
+  local agent = thread and { name = thread.new and "new T3 thread" or M.truncate(thread.thread.title, 40) }
+    or require("reviewr").paired()
   local name = s and (s.label or s.name)
   local left = "  change " .. (name and ("│ " .. name .. " ") or "")
     .. "│ " .. n .. (n == 1 and " comment" or " comments")
@@ -1067,8 +1126,9 @@ function M.winbar()
   local right = M.hint(#require("reviewr.store").unsent()) .. " "
   local width = vim.api.nvim_win_get_width(vim.g.statusline_winid or 0)
   local gap = width - vim.fn.strwidth(left) - vim.fn.strwidth(right)
-  if gap < 2 then return left end
-  return left .. string.rep(" ", gap) .. right
+  local bar = gap < 2 and left or left .. string.rep(" ", gap) .. right
+  -- titles come from outside, and the winbar evaluates %{…}
+  return (bar:gsub("%%", "%%%%"))
 end
 
 return M

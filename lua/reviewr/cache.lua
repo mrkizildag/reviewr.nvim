@@ -10,6 +10,8 @@ function M.list_path(root)
   return dir() .. "/" .. (root and ("prs-" .. vim.fn.sha256(root) .. ".json") or "prs.json")
 end
 
+function M.threads_path(host) return dir() .. "/threads-" .. vim.fn.sha256(host) .. ".json" end
+
 function M.details_path(url) return dir() .. "/details/" .. vim.fn.sha256(url) .. ".json" end
 
 -- The decoded table in path, or nil when there is none or it is unreadable.

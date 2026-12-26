@@ -42,6 +42,13 @@ them.
   other's edits in their turn views; that is accepted, don't engineer around it.
 - With several agents and no pairing, show the picker, likeliest first.
 
+**T3 Code**
+- `lua/reviewr/t3.lua` is the only code that talks to T3, through its CLI, over
+  ssh for other machines. Only the project list comes from its database.
+- `t3 thread send` runs at once, so a send always goes through the preview box,
+  carries only the unsent comments of the open pull request, and names it.
+- The thread is forgotten when the review closes or shows something it doesn't cover.
+
 **Rex**
 - cmd+r toggles: in a review it hides it (`session.detach_block`, Neovim keeps
   running with its comments), in an agent's pane it shows/hides that agent's

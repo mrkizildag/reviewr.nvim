@@ -32,6 +32,11 @@ COMMANDS                                                *reviewr-commands*
         pull request of this repository, fetched into a private ref and
         shown against its merge base; if its branch is checked out in a
         worktree, that worktree's branch view). Needs the gh CLI.
+  :ReviewrThreads [id]
+      pick a T3 Code thread (on the machines in t3.hosts) and review its pull
+      requests; `s` then shows the message and sends it to that thread. With
+      an id, the pull requests of that thread on this machine. With t3.hosts
+      set, :ReviewrPR without an argument opens the same list
   :ReviewrPR [number|owner/repo#number|url]
         Review a pull request. Without an argument, pick among the open
         pull requests you authored or were asked to review. One outside
