@@ -1528,6 +1528,24 @@ test("details from disk are reused only while the PR's updatedAt matches", funct
   press_keys("<Esc>")
 end)
 
+test("the notice about a PR's worktree fits a narrow screen", function()
+  local tree = pr.base .. "/" .. ("long-"):rep(20) .. "tree"
+  pr.git("worktree add -q -b feat " .. tree .. " refs/reviewr/pr/7")
+  gh_stub(function() return view(7) end)
+  local columns, notify, said = vim.o.columns, vim.notify, nil
+  vim.o.columns = 80
+  vim.notify = function(text) said = text end
+  reviewr.close()
+  vim.cmd("cd " .. pr.clone)
+  local ok, err = pcall(reviewr.set_scope, "pr", { pr = 7 })
+  vim.notify, vim.o.columns = notify, columns
+  leave_pr_review()
+  pr.git("worktree remove --force " .. tree)
+  pr.git("branch -q -D feat")
+  assert(ok, err)
+  assert(said and said:find("checked out", 1, true) and vim.fn.strwidth(said) <= 65, tostring(said))
+end)
+
 test("a PR whose head branch is checked out in a worktree opens that worktree's branch view", function()
   local wt = vim.fn.resolve(pr.base .. "/wt")
   pr.git("worktree add -q -b feat " .. wt .. " refs/reviewr/pr/7")
